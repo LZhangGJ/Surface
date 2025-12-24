@@ -7,13 +7,14 @@ from typing import Tuple, Optional, List
 from torch.utils.data import Dataset, DataLoader
 import pytorch_lightning as pl
 from monai import transforms as MT
-import config as cfg
+
 
 def custom_collate(batch):
     """Custom collate to handle variable size 3D volumes.
     Returns a list of items instead of stacking them, allowing GPU resizing later.
     """
     return batch
+
 
 class SurfaceDataset3D(Dataset):
     """3D Surface Detection Dataset.
@@ -25,7 +26,8 @@ class SurfaceDataset3D(Dataset):
         images_dir: Path,
         labels_dir: Optional[Path],
         volume_files: Optional[List[str]] = None,
-        volume_shape: Tuple[int, int, int] = cfg.MODEL_INPUT_SIZE, 
+        volume_shape: Tuple[int, int, int] = (160, 160, 160),
+        dummy_label_value: int = 2,
     ):
         super().__init__()
         self.images_dir = images_dir
@@ -33,6 +35,7 @@ class SurfaceDataset3D(Dataset):
         self.labels_dir = labels_dir if labels_dir is not None else Path("__no_label__")
         self.volume_files = volume_files
         self.volume_shape = volume_shape
+        self.dummy_label_value = dummy_label_value
 
         # Validate and populate volume_files
         self._prepare_volume_files()
@@ -40,14 +43,13 @@ class SurfaceDataset3D(Dataset):
     def _prepare_volume_files(self):
         """Validate and index provided volumes, updating self.volume_files."""
         if self.volume_files is None:
-             print(f"No volume files specified. Scanning {self.images_dir}...")
-             # Priority: npy > npz > tif
-             extensions = [".npy", ".npz", ".tif"]
-             self.volume_files = []
-             for ext in extensions:
-                 # glob returns full paths, we just want filenames
-                 files = sorted([p.name for p in self.images_dir.glob(f"*{ext}")])
-                 self.volume_files.extend(files)
+            print(f"No volume files specified. Scanning {self.images_dir}...")
+            # Priority: npy > npz > tif
+            extensions = [".npy", ".npz", ".tif"]
+            self.volume_files = []
+            for ext in extensions:
+                files = sorted([p.name for p in self.images_dir.glob(f"*{ext}")])
+                self.volume_files.extend(files)
 
         valid_files = []
         for filename in self.volume_files:
@@ -66,18 +68,18 @@ class SurfaceDataset3D(Dataset):
         filename = self.volume_files[idx]
         # Load raw data -> (D, H, W)
         image, mask = self._load_from_raw(filename)
-        
+
         # Optimization: Convert directly to Tensor -> float16 -> Scale -> Add channel dim
         image_t = torch.from_numpy(image).half().div_(255.0).unsqueeze(0)
 
         # Handle Mask
         if mask is not None:
-             mask_t = torch.from_numpy(mask).long().unsqueeze(0)
+            mask_t = torch.from_numpy(mask).long().unsqueeze(0)
         else:
-             # Return dummy mask for test set (class 2 is ignored in loss)
-             mask_t = torch.full_like(image_t, 2, dtype=torch.long)
+            # Return dummy mask for test set (ignored in loss)
+            # Use same spatial shape as image_t (C,D,H,W) but long dtype
+            mask_t = torch.full_like(image_t, self.dummy_label_value, dtype=torch.long)
 
-        # Return fragment ID (filename without extension) for prediction grouping
         frag_id = Path(filename).stem
         return image_t, mask_t, frag_id
 
@@ -88,15 +90,10 @@ class SurfaceDataset3D(Dataset):
         if path.suffix == ".npz":
             data = np.load(str(path))
             return data[list(data.files)[0]]
-        # Original dataset format
         return tifffile.imread(str(path))
 
-    def _load_from_raw(
-        self,
-        volume_file: str,
-    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    def _load_from_raw(self, volume_file: str) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """Helper to load image and mask from raw files."""
-        # Load from disk
         image_path = self.images_dir / volume_file
         image_volume = self._load_file(image_path)
 
@@ -107,6 +104,7 @@ class SurfaceDataset3D(Dataset):
 
         return image_volume, label_volume
 
+
 class SurfaceDataModule(pl.LightningDataModule):
     """Lightning DataModule for Surface Detection.
     Uses MONAI 3D augmentations on GPU with dynamic resizing.
@@ -116,15 +114,15 @@ class SurfaceDataModule(pl.LightningDataModule):
         self,
         train_images_dir: Path,
         train_labels_dir: Path,
-        volume_shape: Tuple[int, int, int] = cfg.MODEL_INPUT_SIZE,
+        volume_shape: Tuple[int, int, int] = (160, 160, 160),
         val_split: float = 0.2,
-        batch_size: int = cfg.BATCH_SIZE,
-        num_workers: int = cfg.NUM_WORKERS
+        batch_size: int = 1,
+        num_workers: int = 2,
+        dummy_label_value: int = 2,
+        seed: int = 42,
     ):
         super().__init__()
         self.save_hyperparameters()
-
-        # Will be set in setup()
         self.train_dataset = None
         self.val_dataset = None
         self.test_dataset = None
@@ -135,16 +133,22 @@ class SurfaceDataModule(pl.LightningDataModule):
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
             MT.RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-            MT.RandRotated(keys=["image", "label"], range_x=0.1, range_y=0.1, range_z=0.1, prob=0.3, keep_size=True, mode=["bilinear", "nearest"]),
+            MT.RandRotated(
+                keys=["image", "label"],
+                range_x=0.1, range_y=0.1, range_z=0.1,
+                prob=0.3,
+                keep_size=True,
+                mode=["bilinear", "nearest"]
+            ),
             MT.RandShiftIntensityd(keys=["image"], offsets=0.1, prob=0.5),
             MT.RandGaussianNoised(keys=["image"], prob=0.3, mean=0.0, std=0.01),
         ])
-        
+
         # Validation transforms: Just Resize
         self.val_augments = MT.Compose([
             MT.Resized(keys=["image", "label"], spatial_size=volume_shape, mode=["trilinear", "nearest"])
         ])
-        
+
         # Validation transforms for Image ONLY (for test set)
         self.val_image_augments = MT.Compose([
             MT.Resized(keys=["image"], spatial_size=volume_shape, mode=["trilinear"])
@@ -154,20 +158,18 @@ class SurfaceDataModule(pl.LightningDataModule):
         """Setup datasets for different stages."""
         print(f"\nSetting up training data...")
 
-        # Get all available training files
         extensions = [".npy", ".npz", ".tif"]
         all_files = []
         for ext in extensions:
-             files = sorted([f.name for f in self.hparams.train_images_dir.glob(f"*{ext}")])
-             all_files.extend(files)
+            files = sorted([f.name for f in self.hparams.train_images_dir.glob(f"*{ext}")])
+            all_files.extend(files)
 
         if not all_files:
             raise RuntimeError(f"No volume files found in {self.hparams.train_images_dir}. Check your data path.")
 
-        # Shuffle for random split
-        random.seed(42)
+        random.seed(self.hparams.seed)
         random.shuffle(all_files)
-        # Split into train/val
+
         split_idx = int(len(all_files) * (1 - self.hparams.val_split))
         train_files = all_files[:split_idx]
         val_files = all_files[split_idx:]
@@ -176,19 +178,20 @@ class SurfaceDataModule(pl.LightningDataModule):
         print(f"Train files: {len(train_files)}")
         print(f"Val files: {len(val_files)}")
 
-        # Create train dataset
         self.train_dataset = SurfaceDataset3D(
             images_dir=self.hparams.train_images_dir,
             labels_dir=self.hparams.train_labels_dir,
             volume_files=train_files,
-            volume_shape=self.hparams.volume_shape
+            volume_shape=self.hparams.volume_shape,
+            dummy_label_value=self.hparams.dummy_label_value,
         )
-        # Create validation dataset
+
         self.val_dataset = SurfaceDataset3D(
             images_dir=self.hparams.train_images_dir,
             labels_dir=self.hparams.train_labels_dir,
             volume_files=val_files,
-            volume_shape=self.hparams.volume_shape
+            volume_shape=self.hparams.volume_shape,
+            dummy_label_value=self.hparams.dummy_label_value,
         )
 
     def train_dataloader(self) -> DataLoader:
@@ -219,14 +222,16 @@ class SurfaceDataModule(pl.LightningDataModule):
             return super().on_after_batch_transfer(batch, dataloader_idx)
 
         x_list, y_list, frag_ids = [], [], []
-        # Use root_device from trainer
-        device = self.trainer.strategy.root_device if self.trainer else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        
+        device = (
+            self.trainer.strategy.root_device
+            if self.trainer else
+            torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        )
+
         transforms = self.gpu_augments if self.trainer.training else self.val_augments
 
         for item in batch:
             x, y, frag_id = item
-            # Explicitly move to GPU before MONAI transforms
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
 
