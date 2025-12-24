@@ -5,6 +5,9 @@ from typing import Tuple, Dict
 from monai.losses import DiceCELoss, TverskyLoss, HausdorffDTLoss
 import config as cfg
 
+from utils import soft_dice_cldice
+
+
 
 class SurfaceSegmentation3D(pl.LightningModule):
     """3D Surface Segmentation using a custom network.
@@ -40,6 +43,7 @@ class SurfaceSegmentation3D(pl.LightningModule):
             to_onehot_y=False,
             include_background=True,
         )
+        self.criterion_cldice = soft_dice_cldice()
         self.criterion_hd = HausdorffDTLoss(
             softmax=True,
             include_background=False,
@@ -74,13 +78,14 @@ class SurfaceSegmentation3D(pl.LightningModule):
 
         loss_tversky = self.criterion_tversky(logits, targets_masked_ohe)
         loss_dice_ce = self.criterion_dice_ce(logits, targets_masked_ohe)
+        loss_cldice = self.criterion_cldice(logits, targets_masked_ohe)
         if mask.all():  # 这个 batch 全是标注 voxel
             loss_hd = self.criterion_hd(logits, targets_onehot)  # 注意用未mask的onehot
         else:
             loss_hd = logits.new_tensor(0.0)
 
 
-        return loss_tversky + loss_dice_ce# + self.hd_weight * loss_hd
+        return loss_tversky + loss_dice_ce + loss_cldice# + self.hd_weight * loss_hd
 
     def _compute_metrics(self, preds_logits: torch.Tensor, targets_class_indices: torch.Tensor) -> dict:
         preds_proba = torch.softmax(preds_logits, dim=1)
