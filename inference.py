@@ -21,10 +21,12 @@ def parse_args():
     p.add_argument("--train_images_dir", type=Path, default=Path("npzs/train_images"))
     p.add_argument("--train_labels_dir", type=Path, default=Path("npzs/train_labels"))
     p.add_argument("--test_images_dir", type=Path, default=Path("test_images"))
-    p.add_argument("--output_dir", type=Path, default=Path("./ckpt/swin160_HausdorffDTLoss_mask2"))
+    p.add_argument("--output_dir", type=Path, default=Path("./ckpt/swin160_raw"))
     p.add_argument("--checkpoint_dir", type=Path, default=Path("vesuvius-surface-detection-3d-checkpoints/pytorch/default/4"))
 
     # ---- Model ----
+    p.add_argument("--use_net", type=str, default=r"swinunetr", help="model architecture to use")
+
     p.add_argument("--model_input_size", type=int, nargs=3, default=[160, 160, 160], help="(D H W)")
     p.add_argument("--in_channels", type=int, default=1)
     p.add_argument("--out_channels", type=int, default=3)
@@ -52,15 +54,41 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     # 1) Model architecture
-    net = SwinUNETR(
-        in_channels=args.in_channels,
-        out_channels=args.out_channels,
-        feature_size=args.feature_size,
-        use_v2=args.use_v2,
-        drop_rate=args.drop_rate,
-        attn_drop_rate=args.attn_drop_rate,
-        dropout_path_rate=args.dropout_path_rate,
-    )
+    if args.use_net.lower() == "swinunetr":
+        net = SwinUNETR(
+            in_channels=args.in_channels,
+            out_channels=args.out_channels,
+            feature_size=args.feature_size,
+            use_v2=args.use_v2,
+            drop_rate=args.drop_rate,
+            attn_drop_rate=args.attn_drop_rate,
+            dropout_path_rate=args.dropout_path_rate,
+        )
+    elif args.use_net.lower() == "unetr":
+        from monai.networks.nets import UNETR
+        net = UNETR(
+            in_channels=args.in_channels,
+            out_channels=args.out_channels,
+            img_size=tuple(args.model_input_size),
+            feature_size=args.feature_size,
+        )
+    elif args.use_net.lower() == "vnet":
+        from monai.networks.nets import VNet
+        net = VNet(
+            spatial_dims=3,
+            in_channels=args.in_channels,
+            out_channels=args.out_channels,
+        )
+
+        
+    elif args.use_net.lower() == "dynunet":
+        from monai.networks.nets import DynUNet
+        net = DynUNet(
+            spatial_dims=3,
+            in_channels=args.in_channels,
+            out_channels=args.out_channels,
+            
+        )       
     net_name = net.__class__.__name__
 
     # 2) Load checkpoint
